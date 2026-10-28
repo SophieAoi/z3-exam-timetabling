@@ -12,16 +12,19 @@ Formulations:
     - Formulation B: Boolean one-hot encoding with pseudo-Boolean constraints (Fast)
 
 Usage:
-    python solver.py sat1.txt                           # Run Formulation A (default)
-    python solver.py -f b sat1.txt                      # Run Formulation B
-    python solver.py --extended sat1.txt                # Run with extended constraints X1-X3
-    python solver.py --extended --constraints X1,X3 sat1.txt   # Only some of X1-X3
-    python solver.py --extended --invigilators 2 --max-per-day 2 sat9.txt   # Tune X1-X3
-    python solver.py --check-unique sat1.txt            # Check if solution is unique
-    python solver.py --explain unsat1.txt               # Extract minimal UNSAT core explanation
-    python solver.py --stats sat1.txt                   # Print Z3 statistics (conflicts/decisions)
+    python solver.py instances/sat1.txt                 # Run Formulation A (default)
+    python solver.py -f b instances/sat1.txt            # Run Formulation B
+    python solver.py --extended instances/sat1.txt      # Run with extended constraints X1-X3
+    python solver.py --extended --constraints X1,X3 instances/sat1.txt   # Only some of X1-X3
+    python solver.py --extended --invigilators 2 --max-per-day 2 instances/sat9.txt   # Tune X1-X3
+    python solver.py --check-unique instances/sat1.txt  # Check if solution is unique
+    python solver.py --explain instances/unsat1.txt     # Extract minimal UNSAT core explanation
+    python solver.py --stats instances/sat1.txt         # Print Z3 statistics (conflicts/decisions)
     python solver.py --test                             # Run the test suite
     python solver.py --benchmark                        # Scaling experiment A vs B
+
+    A bare file name that does not exist (e.g. sat1.txt) is also looked up
+    in the instances/ folder next to this script.
 
 ------------------------------------------------------------------------------
 Notation (matches the report)
@@ -591,7 +594,7 @@ def run_scaling_experiment(exam_sizes=(10, 20, 30, 40, 50), out_dir="benchmark_t
 
 
 # --------------------------- Tests -----------------------------------
-HERE = os.path.dirname(os.path.abspath(__file__))
+INSTANCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instances")
 
 
 def random_instance(rng, max_exams=4, max_slots=4, max_rooms=3, max_students=5):
@@ -627,9 +630,10 @@ def quiet_solve(inst, **kwargs):
 class SolverTests(unittest.TestCase):
 
     def sample_files(self):
-        files = sorted(glob.glob(os.path.join(HERE, "sat*.txt")) + glob.glob(os.path.join(HERE, "unsat*.txt")))
+        files = sorted(glob.glob(os.path.join(INSTANCE_DIR, "sat*.txt")) +
+                       glob.glob(os.path.join(INSTANCE_DIR, "unsat*.txt")))
         if not files:
-            self.skipTest("no sample instances next to solver.py")
+            self.skipTest("no sample instances in instances/")
         return files
 
     def test_sample_instances(self):
@@ -691,7 +695,7 @@ class SolverTests(unittest.TestCase):
     def test_check_unique(self):
         """sat1 (1 exam, 1 slot, 1 room) has one timetable; sat6 has several."""
         for name, unique in [("sat1.txt", True), ("sat6.txt", False)]:
-            path = os.path.join(HERE, name)
+            path = os.path.join(INSTANCE_DIR, name)
             if not os.path.exists(path):
                 self.skipTest(f"{name} missing")
             for f in "ab":
@@ -738,7 +742,8 @@ def parse_constraints(text):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Z3-based exam timetabling solver")
-    parser.add_argument("files", nargs="*", default=["sat1.txt"], help="instance file(s)")
+    parser.add_argument("files", nargs="*", default=[os.path.join(INSTANCE_DIR, "sat1.txt")],
+                        help="instance file(s)")
     parser.add_argument("-f", dest="formulation", type=str.lower, choices=["a", "b"], default="a",
                         help="formulation: a = Integer CSP (default), b = Boolean one-hot")
     parser.add_argument("--check-unique", action="store_true", help="check whether the timetable is unique")
@@ -764,6 +769,9 @@ if __name__ == '__main__':
         run_scaling_experiment()
     else:
         for fn in args.files:
+            # Shortcut: "sat1.txt" also finds instances/sat1.txt
+            if not os.path.exists(fn) and os.path.exists(os.path.join(INSTANCE_DIR, fn)):
+                fn = os.path.join(INSTANCE_DIR, fn)
             print(f"\n=== {fn} [Formulation {args.formulation.upper()}] ===")
             inst = read_file(fn)
             cfg = ExtendedConfig(inst, enabled=args.constraints)

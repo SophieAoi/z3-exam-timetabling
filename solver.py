@@ -2,8 +2,10 @@
 COMP3070 Symbolic AI - Coursework 1
 Z3-based Exam Timetabling Solver
 
-read_file() and the Instance class are taken unchanged from the module
-template. Everything else is our own work.
+read_file() and the Instance class are taken from the module template, with
+only minor syntax fixes (a missing f-string prefix in an error message, a raw
+string for the regex and a stray semicolon removed). Everything else is our
+own work.
 
 Formulations:
     - Formulation A: Integer CSP encoding (Baseline)
@@ -13,9 +15,13 @@ Usage:
     python solver.py sat1.txt                           # Run Formulation A (default)
     python solver.py -f b sat1.txt                      # Run Formulation B
     python solver.py --extended sat1.txt                # Run with extended constraints X1-X3
+    python solver.py --extended --constraints X1,X3 sat1.txt   # Only some of X1-X3
+    python solver.py --extended --invigilators 2 --max-per-day 2 sat9.txt   # Tune X1-X3
     python solver.py --check-unique sat1.txt            # Check if solution is unique
     python solver.py --explain unsat1.txt               # Extract minimal UNSAT core explanation
     python solver.py --stats sat1.txt                   # Print Z3 statistics (conflicts/decisions)
+    python solver.py --test                             # Run the test suite
+    python solver.py --benchmark                        # Scaling experiment A vs B
 
 ------------------------------------------------------------------------------
 Notation (matches the report)
@@ -48,14 +54,22 @@ Additional constraints (only with --extended; parameters in ExtendedConfig)
 ------------------------------------------------------------------------------
 """
 from z3 import *
+import argparse
+import csv
+import glob
+import io
+import itertools
+import os
+import random
 import re
-import sys
 import time
+import unittest
 from collections import defaultdict
+from contextlib import redirect_stdout
 from itertools import combinations
 
 
-# ===================== Template code (unchanged) =====================
+# ============ Template code (minor syntax fixes only) ================
 class Instance:
     def __init__(self):
         self.number_of_students = 0
@@ -99,21 +113,42 @@ def read_file(filename):
 # =================== End of template code ============================
 
 
+EXTENDED_CONSTRAINTS = ("X1", "X2", "X3")
+
+
 class ExtendedConfig:
     """Parameters for the additional constraints X1-X3.
 
     The instance files carry no data for these, so the defaults are chosen
     to be realistic but are only applied with --extended. This keeps the
     core sat/unsat answers identical to the specification on unseen instances.
+    Every parameter can be overridden from the command line, and `enabled`
+    selects which of X1-X3 are added.
+
+    The sample instances are small and tightly packed, so each of X1-X3 on
+    its own already turns some sat samples unsat (e.g. sat4 needs both rooms
+    in its only slot, so any invigilator limit below 2 breaks it). That is
+    the intended effect of a binding constraint; --explain names the cause.
     """
-    def __init__(self, inst):
+    def __init__(self, inst, enabled=EXTENDED_CONSTRAINTS):
+        self.enabled = set(enabled)
         # X1: invigilators available per slot (default: one fewer than rooms, min 1)
         self.max_exams_per_slot = max(1, inst.number_of_rooms - 1)
-        # X2: {room: set of slots it is unavailable}; default: room 0 closed in the last slot
-        self.room_unavailable = {0: {inst.number_of_slots - 1}} if inst.number_of_slots > 1 else {}
-        # X3: slots per day and max exams per student per day
+        # X2: {room: set of slots it is unavailable}; default: the largest room
+        #     (e.g. the main hall) is booked for another event in the first slot.
+        #     Skipped with a single room, where it would just delete a slot.
+        self.room_unavailable = {}
+        if inst.number_of_rooms > 1 and inst.number_of_slots > 0:
+            largest = max(range(inst.number_of_rooms), key=lambda r: inst.room_capacities[r])
+            self.room_unavailable = {largest: {0}}
+        # X3: slots per day and max exams per student per day. With 3 slots a
+        #     day C4 already allows at most 2 (slots 0 and 2), so m = 1 is the
+        #     value that actually adds a restriction.
         self.slots_per_day = 3
         self.max_exams_per_day = 1
+
+    def number_of_days(self, T):
+        return (T + self.slots_per_day - 1) // self.slots_per_day
 
 
 # --------------------------- Preprocessing ---------------------------
@@ -144,7 +179,7 @@ def preprocess(inst):
 def build_model_a(inst, extended=False, cfg=None, track_unsat=False):
     """Formulation A: one Int slot[e] and one Int room[e] per exam.
 
-    With track_unsat=True every main constraint is added with a label so
+    With track_unsat=True every constraint is added with a label so
     that solver.unsat_core() can name the constraints that cause unsat.
     """
     E, T, R = inst.number_of_exams, inst.number_of_slots, inst.number_of_rooms
@@ -195,19 +230,26 @@ def build_model_a(inst, extended=False, cfg=None, track_unsat=False):
     if extended:
         cfg = cfg or ExtendedConfig(inst)
         # X1: invigilator limit - at most k exams per slot.
-        for t in range(T):
-            s.add(AtMost(*[slot[e] == t for e in range(E)], cfg.max_exams_per_slot))
+        #     (Z3's AtMost needs at least one literal, so skip it when E = 0.)
+        if "X1" in cfg.enabled and E > 0:
+            for t in range(T):
+                add_c(AtMost(*[slot[e] == t for e in range(E)], cfg.max_exams_per_slot),
+                      f"X1: at most {cfg.max_exams_per_slot} exams in slot {t}")
         # X2: room unavailability.
-        for r, bad_slots in cfg.room_unavailable.items():
-            for e in range(E):
-                for t in bad_slots:
-                    s.add(Not(And(room[e] == r, slot[e] == t)))
+        if "X2" in cfg.enabled:
+            for r, bad_slots in cfg.room_unavailable.items():
+                for e in range(E):
+                    for t in bad_slots:
+                        add_c(Not(And(room[e] == r, slot[e] == t)),
+                              f"X2: room {r} unavailable in slot {t} (exam {e})")
         # X3: daily load per student; day(e) = slot[e] / slots_per_day.
-        for st, exams in exams_of.items():
-            if len(exams) > cfg.max_exams_per_day:
-                for d in range((T + cfg.slots_per_day - 1) // cfg.slots_per_day):
-                    on_day = [slot[e] / cfg.slots_per_day == d for e in exams]
-                    s.add(AtMost(*on_day, cfg.max_exams_per_day))
+        if "X3" in cfg.enabled:
+            for st, exams in exams_of.items():
+                if len(exams) > cfg.max_exams_per_day:
+                    for d in range(cfg.number_of_days(T)):
+                        on_day = [slot[e] / cfg.slots_per_day == d for e in exams]
+                        add_c(AtMost(*on_day, cfg.max_exams_per_day),
+                              f"X3: student {st} at most {cfg.max_exams_per_day} exam(s) on day {d}")
 
     return s, (slot, room)
 
@@ -249,7 +291,7 @@ def build_model_b(inst, extended=False, cfg=None, track_unsat=False):
     #     if no room fits, the list is empty and the constraint is False.
     for e in range(E):
         lits = [(x[e, t, r], 1) for (ee, t, r) in x if ee == e]
-        add_c(PbEq(lits, 1) if lits else False, f"C1_C3: exam {e} ({n[e]} students) needs valid room/slot")
+        add_c(PbEq(lits, 1) if lits else BoolVal(False), f"C1_C3: exam {e} ({n[e]} students) needs valid room/slot")
 
     # Link y[e, t] <-> Or(x[e, t, r]). This is a definition, not a timetabling
     # rule, so it is never tracked and cannot appear in an unsat core.
@@ -279,36 +321,79 @@ def build_model_b(inst, extended=False, cfg=None, track_unsat=False):
     if extended:
         cfg = cfg or ExtendedConfig(inst)
         # X1: invigilator limit - at most k exams per slot.
-        for t in range(T):
-            s.add(AtMost(*[y[e][t] for e in range(E)], cfg.max_exams_per_slot))
+        #     (Z3's AtMost needs at least one literal, so skip it when E = 0.)
+        if "X1" in cfg.enabled and E > 0:
+            for t in range(T):
+                add_c(AtMost(*[y[e][t] for e in range(E)], cfg.max_exams_per_slot),
+                      f"X1: at most {cfg.max_exams_per_slot} exams in slot {t}")
         # X2: room unavailability - simply switch off the matching x variables.
-        for r, bad_slots in cfg.room_unavailable.items():
-            for e in range(E):
-                for t in bad_slots:
-                    if (e, t, r) in x:
-                        s.add(Not(x[e, t, r]))
+        if "X2" in cfg.enabled:
+            for r, bad_slots in cfg.room_unavailable.items():
+                for e in range(E):
+                    for t in bad_slots:
+                        if (e, t, r) in x:
+                            add_c(Not(x[e, t, r]), f"X2: room {r} unavailable in slot {t} (exam {e})")
         # X3: daily load per student - count y over the slots of each day.
-        for st, exams in exams_of.items():
-            if len(exams) > cfg.max_exams_per_day:
-                for d in range((T + cfg.slots_per_day - 1) // cfg.slots_per_day):
-                    day_slots = range(d * cfg.slots_per_day, min(T, (d + 1) * cfg.slots_per_day))
-                    on_day = [y[e][t] for e in exams for t in day_slots]
-                    s.add(AtMost(*on_day, cfg.max_exams_per_day))
+        if "X3" in cfg.enabled:
+            for st, exams in exams_of.items():
+                if len(exams) > cfg.max_exams_per_day:
+                    for d in range(cfg.number_of_days(T)):
+                        day_slots = range(d * cfg.slots_per_day, min(T, (d + 1) * cfg.slots_per_day))
+                        on_day = [y[e][t] for e in exams for t in day_slots]
+                        add_c(AtMost(*on_day, cfg.max_exams_per_day),
+                              f"X3: student {st} at most {cfg.max_exams_per_day} exam(s) on day {d}")
 
     return s, (x, y)
 
 
 # --------------------------- Solver Execution ------------------------
-def solve(instance, formulation="a", extended=False, check_unique=False, explain=False, show_stats=False):
+def build_model(inst, formulation="a", extended=False, cfg=None, track_unsat=False):
+    """Dispatch to Formulation A or B."""
+    builder = build_model_b if formulation == "b" else build_model_a
+    return builder(inst, extended=extended, cfg=cfg, track_unsat=track_unsat)
+
+
+def decode(model, handles, formulation, inst):
+    """Turn a Z3 model into a list of (exam, slot, room) triples."""
+    if formulation == "b":
+        # exactly one x[e,t,r] is true per exam (C1), so collect the true ones
+        x, _ = handles
+        return [(e, t, r) for (e, t, r), var in x.items() if is_true(model.eval(var))]
+    slot, room = handles
+    return [(e, model.eval(slot[e]).as_long(), model.eval(room[e]).as_long())
+            for e in range(inst.number_of_exams)]
+
+
+def another_timetable_exists(solver, handles, formulation, timetable):
+    """Multiple solutions: block the found timetable and ask Z3 again.
+    sat means a different timetable exists; unsat means it was unique.
+    The blocking clause is added inside push/pop so the solver is left unchanged."""
+    solver.push()
+    if formulation == "b":
+        x, _ = handles
+        solver.add(Or([Not(x[e, t, r]) for e, t, r in timetable]))
+    else:
+        slot, room = handles
+        solver.add(Or([Or(slot[e] != t, room[e] != r) for e, t, r in timetable]))
+    result = solver.check()
+    solver.pop()
+    return result == sat
+
+
+def z3_stat(stats, key, default=0):
+    """Read one counter from a Z3 Statistics object (0 if Z3 did not record it)."""
+    return stats.get_key_value(key) if key in stats.keys() else default
+
+
+def solve(instance, formulation="a", extended=False, cfg=None, check_unique=False, explain=False, show_stats=False):
     """Build the chosen formulation, check it, and print the result.
 
     Returns (result, timetable, elapsed_ms); timetable is a list of
     (exam, slot, room) triples, or None if the instance is unsat.
     """
-    if formulation == "b":
-        solver, handles = build_model_b(instance, extended=extended, track_unsat=explain)
-    else:
-        solver, handles = build_model_a(instance, extended=extended, track_unsat=explain)
+    if extended:
+        cfg = cfg or ExtendedConfig(instance)
+    solver, handles = build_model(instance, formulation, extended=extended, cfg=cfg, track_unsat=explain)
 
     # Step 3 of the spec: time only the satisfiability check (Step 2),
     # not file reading, encoding or model extraction.
@@ -316,30 +401,20 @@ def solve(instance, formulation="a", extended=False, check_unique=False, explain
     result = solver.check()
     elapsed_ms = (time.perf_counter() - start) * 1000
 
-    # Decode the Z3 model into (exam, slot, room) triples
-    timetable = None
-    if result == sat:
-        m = solver.model()
-        if formulation == "b":
-            # exactly one x[e,t,r] is true per exam (C1), so collect the true ones
-            x, _ = handles
-            timetable = []
-            for (e, t, r), var in x.items():
-                if is_true(m.eval(var)):
-                    timetable.append((e, t, r))
-        else:
-            slot, room = handles
-            timetable = [(e, m.eval(slot[e]).as_long(), m.eval(room[e]).as_long())
-                         for e in range(instance.number_of_exams)]
+    timetable = decode(solver.model(), handles, formulation, instance) if result == sat else None
 
     if result == sat:
         print("sat")
         print_timetable(timetable)
-        problems = verify(instance, timetable)
-        print("Verified: all main constraints hold" if not problems
+        problems = verify(instance, timetable, cfg if extended else None)
+        checked = "main and additional" if extended else "main"
+        print(f"Verified: all {checked} constraints hold" if not problems
               else "VERIFICATION FAILED:\n  " + "\n  ".join(problems))
+    elif result == unknown:
+        # Only happens on a timeout / resource limit; we cannot claim unsat
+        print(f"unknown ({solver.reason_unknown()})")
     else:
-        print("unsat")   # (unknown is also reported here; it would only occur on a timeout)
+        print("unsat")
         # The unsat core is a subset of the labelled constraints that is
         # already unsatisfiable on its own, i.e. the reason there is no timetable.
         if explain:
@@ -356,24 +431,18 @@ def solve(instance, formulation="a", extended=False, check_unique=False, explain
         stats = solver.statistics()
         for k in ["conflicts", "decisions", "propagations", "restarts"]:
             if k in stats.keys():
-                print(f"  {k}: {stats[k]}")
+                print(f"  {k}: {z3_stat(stats, k)}")
 
-    # Multiple solutions: block the found timetable and ask Z3 again.
-    # sat means a different timetable exists; unsat means it was unique.
     if check_unique and result == sat:
-        if formulation == "b":
-            x, _ = handles
-            solver.add(Or([Not(var) for (e, t, r), var in x.items() if (e, t, r) in timetable]))
-        else:
-            slot, room = handles
-            solver.add(Or([Or(slot[e] != t, room[e] != r) for e, t, r in timetable]))
-        print("Another timetable exists" if solver.check() == sat else "Timetable is unique")
+        print("Another timetable exists" if another_timetable_exists(solver, handles, formulation, timetable)
+              else "Timetable is unique")
 
     return result, timetable, elapsed_ms
 
 
-def verify(inst, timetable):
-    """Independent plain-Python check of C1-C5 (does not use Z3).
+def verify(inst, timetable, cfg=None):
+    """Independent plain-Python check of C1-C5, and of the enabled X1-X3
+    when cfg is given (does not use Z3).
     Returns a list of violation messages; empty means the timetable is valid."""
     n, exams_of, _ = preprocess(inst)
     where = {e: (t, r) for e, t, r in timetable}
@@ -387,6 +456,8 @@ def verify(inst, timetable):
             errors.append(f"C1: exam {e} out of range")
         elif n[e] > inst.room_capacities[r]:                                # C3
             errors.append(f"C3: exam {e} ({n[e]} students) in room {r} (cap {inst.room_capacities[r]})")
+    if errors:
+        return errors   # the checks below assume every exam has a valid (slot, room)
     used = defaultdict(list)
     for e, (t, r) in where.items():                                         # C2
         used[(t, r)].append(e)
@@ -398,6 +469,25 @@ def verify(inst, timetable):
                 errors.append(f"C5: student {st} has exams {a},{b} in the same slot")
             elif d == 1:
                 errors.append(f"C4: student {st} has exams {a},{b} in consecutive slots")
+
+    if cfg is None:
+        return errors
+    if "X1" in cfg.enabled:                                                 # X1
+        per_slot = defaultdict(int)
+        for t, _ in where.values():
+            per_slot[t] += 1
+        errors += [f"X1: {k} exams in slot {t} (limit {cfg.max_exams_per_slot})"
+                   for t, k in per_slot.items() if k > cfg.max_exams_per_slot]
+    if "X2" in cfg.enabled:                                                 # X2
+        errors += [f"X2: exam {e} in room {r}, unavailable in slot {t}"
+                   for e, (t, r) in where.items() if t in cfg.room_unavailable.get(r, ())]
+    if "X3" in cfg.enabled:                                                 # X3
+        for st, exams in exams_of.items():
+            per_day = defaultdict(int)
+            for e in exams:
+                per_day[where[e][0] // cfg.slots_per_day] += 1
+            errors += [f"X3: student {st} has {k} exams on day {d} (limit {cfg.max_exams_per_day})"
+                       for d, k in per_day.items() if k > cfg.max_exams_per_day]
     return errors
 
 
@@ -407,29 +497,290 @@ def print_timetable(timetable):
         print(f"Exam: {e:2d}  Room: {r:2d}  Slot: {t:2d}")
 
 
+# --------------------------- Benchmark (A vs B) ----------------------
+def generate_random_instance(filename, num_exams=30, num_students=50, num_slots=10, num_rooms=5, seed=42):
+    """Write a random instance in the coursework .txt format."""
+    rng = random.Random(seed)
+
+    # Cap room capacities between 15 and 60
+    room_capacities = [rng.randint(15, 60) for _ in range(num_rooms)]
+
+    # Each student enrolls in k random exams (2 to 5)
+    exams_to_students = []
+    for s in range(num_students):
+        k = rng.randint(2, min(5, num_exams))
+        for e in rng.sample(range(num_exams), k):
+            exams_to_students.append((e, s))
+
+    with open(filename, "w") as f:
+        f.write(f"Number of students: {num_students}\n")
+        f.write(f"Number of exams: {num_exams}\n")
+        f.write(f"Number of slots: {num_slots}\n")
+        f.write(f"Number of rooms: {num_rooms}\n")
+        for r, cap in enumerate(room_capacities):
+            f.write(f"Room {r} capacity: {cap}\n")
+        for e, s in exams_to_students:
+            f.write(f"{e} {s}\n")
+
+
+def benchmark_formulation(formulation, inst, runs=3):
+    """Times solver.check() over several runs and reports the median run
+    (its time and its conflict / decision counters)."""
+    samples = []
+    for _ in range(runs):
+        solver, _ = build_model(inst, formulation)
+        start = time.perf_counter()
+        res = solver.check()
+        elapsed = (time.perf_counter() - start) * 1000
+        stats = solver.statistics()
+        samples.append((elapsed, str(res), z3_stat(stats, "conflicts"), z3_stat(stats, "decisions")))
+
+    samples.sort(key=lambda sample: sample[0])
+    median_time, status, conflicts, decisions = samples[len(samples) // 2]
+    return status, median_time, conflicts, decisions
+
+
+def run_scaling_experiment(exam_sizes=(10, 20, 30, 40, 50), out_dir="benchmark_tests",
+                           csv_file="scaling_results.csv"):
+    os.makedirs(out_dir, exist_ok=True)
+    results = []
+
+    print(f"{'Exams':<8}{'Status':<8}{'Time A (ms)':<15}{'Time B (ms)':<15}{'Speedup':<10}")
+    print("-" * 56)
+
+    for E in exam_sizes:
+        test_file = os.path.join(out_dir, f"test_{E}.txt")
+        generate_random_instance(
+            test_file,
+            num_exams=E,
+            num_students=E * 2,
+            num_slots=max(5, E // 3),
+            num_rooms=max(3, E // 5),
+            seed=100 + E
+        )
+
+        inst = read_file(test_file)
+
+        status_a, time_a, conf_a, dec_a = benchmark_formulation("a", inst)
+        status_b, time_b, conf_b, dec_b = benchmark_formulation("b", inst)
+        # Both formulations model the same problem, so they must agree
+        if status_a != status_b:
+            raise RuntimeError(f"{test_file}: Formulation A says {status_a}, B says {status_b}")
+
+        speedup = time_a / time_b if time_b > 0 else 1.0
+        print(f"{E:<8}{status_a:<8}{time_a:<15.2f}{time_b:<15.2f}{speedup:<10.2f}x")
+
+        results.append({
+            "Exams": E,
+            "Result": status_a,
+            "Time_A_ms": round(time_a, 2),
+            "Time_B_ms": round(time_b, 2),
+            "Speedup": round(speedup, 2),
+            "Conflicts_A": conf_a,
+            "Conflicts_B": conf_b,
+            "Decisions_A": dec_a,
+            "Decisions_B": dec_b
+        })
+
+    with open(csv_file, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=results[0].keys())
+        writer.writeheader()
+        writer.writerows(results)
+
+    print(f"\nBenchmark complete! Results saved to '{csv_file}'.")
+
+
+# --------------------------- Tests -----------------------------------
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def random_instance(rng, max_exams=4, max_slots=4, max_rooms=3, max_students=5):
+    """A small random Instance (kept small enough for brute force)."""
+    inst = Instance()
+    inst.number_of_exams = E = rng.randint(0, max_exams)
+    inst.number_of_slots = rng.randint(0, max_slots)
+    inst.number_of_rooms = R = rng.randint(1, max_rooms)
+    inst.number_of_students = S = rng.randint(1, max_students)
+    inst.room_capacities = [rng.randint(0, 4) for _ in range(R)]
+    inst.exams_to_students = [(e, s) for e in range(E) for s in range(S) if rng.random() < 0.35]
+    return inst
+
+
+def brute_force_sat(inst, cfg=None):
+    """Reference answer without Z3: try every assignment of exams to distinct
+    (slot, room) cells and accept the first one verify() finds no fault with."""
+    cells = [(t, r) for t in range(inst.number_of_slots) for r in range(inst.number_of_rooms)]
+    for assignment in itertools.permutations(cells, inst.number_of_exams):
+        timetable = [(e, t, r) for e, (t, r) in enumerate(assignment)]
+        if not verify(inst, timetable, cfg):
+            return True
+    return False
+
+
+def quiet_solve(inst, **kwargs):
+    """solve() with its printed output captured and returned as well."""
+    with redirect_stdout(io.StringIO()) as out:
+        result = solve(inst, **kwargs)
+    return result, out.getvalue()
+
+
+class SolverTests(unittest.TestCase):
+
+    def sample_files(self):
+        files = sorted(glob.glob(os.path.join(HERE, "sat*.txt")) + glob.glob(os.path.join(HERE, "unsat*.txt")))
+        if not files:
+            self.skipTest("no sample instances next to solver.py")
+        return files
+
+    def test_sample_instances(self):
+        """Every provided instance gets the answer its file name promises, with both formulations."""
+        for fn in self.sample_files():
+            expected = unsat if os.path.basename(fn).startswith("unsat") else sat
+            inst = read_file(fn)
+            for f in "ab":
+                with self.subTest(file=os.path.basename(fn), formulation=f):
+                    (result, timetable, _), _ = quiet_solve(inst, formulation=f)
+                    self.assertEqual(result, expected)
+                    if result == sat:
+                        self.assertEqual(verify(inst, timetable), [])
+
+    def test_against_brute_force(self):
+        """Both formulations agree with exhaustive search on random small instances."""
+        rng = random.Random(1)
+        for i in range(300):
+            inst = random_instance(rng)
+            expected = sat if brute_force_sat(inst) else unsat
+            for f in "ab":
+                with self.subTest(case=i, formulation=f):
+                    (result, timetable, _), _ = quiet_solve(inst, formulation=f)
+                    self.assertEqual(result, expected)
+                    if result == sat:
+                        self.assertEqual(verify(inst, timetable), [])
+
+    def test_extended_against_brute_force(self):
+        """Same check with X1-X3 switched on (one at a time and all together)."""
+        rng = random.Random(2)
+        subsets = [("X1",), ("X2",), ("X3",), EXTENDED_CONSTRAINTS]
+        for i in range(150):
+            inst = random_instance(rng, max_slots=5)
+            cfg = ExtendedConfig(inst, enabled=subsets[i % len(subsets)])
+            cfg.slots_per_day = rng.randint(1, 3)
+            cfg.max_exams_per_day = rng.randint(1, 2)
+            expected = sat if brute_force_sat(inst, cfg) else unsat
+            for f in "ab":
+                with self.subTest(case=i, formulation=f, enabled=sorted(cfg.enabled)):
+                    (result, timetable, _), _ = quiet_solve(inst, formulation=f, extended=True, cfg=cfg)
+                    self.assertEqual(result, expected)
+                    if result == sat:
+                        self.assertEqual(verify(inst, timetable, cfg), [])
+
+    def test_unsat_cores_are_unsat(self):
+        """The reported core really is unsatisfiable on its own."""
+        for fn in self.sample_files():
+            if not os.path.basename(fn).startswith("unsat"):
+                continue
+            inst = read_file(fn)
+            for f in "ab":
+                with self.subTest(file=os.path.basename(fn), formulation=f):
+                    solver, _ = build_model(inst, f, track_unsat=True)
+                    self.assertEqual(solver.check(), unsat)
+                    core = solver.unsat_core()
+                    self.assertTrue(len(core) > 0)
+                    self.assertEqual(solver.check(*core), unsat)
+
+    def test_check_unique(self):
+        """sat1 (1 exam, 1 slot, 1 room) has one timetable; sat6 has several."""
+        for name, unique in [("sat1.txt", True), ("sat6.txt", False)]:
+            path = os.path.join(HERE, name)
+            if not os.path.exists(path):
+                self.skipTest(f"{name} missing")
+            for f in "ab":
+                with self.subTest(file=name, formulation=f):
+                    _, out = quiet_solve(read_file(path), formulation=f, check_unique=True)
+                    self.assertIn("Timetable is unique" if unique else "Another timetable exists", out)
+
+    def test_verify_catches_violations(self):
+        """verify() itself rejects each kind of broken timetable."""
+        inst = Instance()
+        inst.number_of_exams, inst.number_of_slots, inst.number_of_rooms = 2, 3, 2
+        inst.room_capacities = [1, 2]
+        inst.exams_to_students = [(0, 0), (0, 1), (1, 1)]     # exam 0: 2 students; exams 0,1 share student 1
+        cases = {
+            "C1": [(0, 0, 1)],                    # exam 1 missing
+            "C3": [(0, 0, 0), (1, 2, 1)],         # exam 0 does not fit room 0
+            "C2": [(0, 0, 1), (1, 0, 1)],         # same room and slot (also C5)
+            "C5": [(0, 0, 1), (1, 0, 0)],         # shared student, same slot
+            "C4": [(0, 0, 1), (1, 1, 0)],         # shared student, consecutive slots
+        }
+        for code, timetable in cases.items():
+            with self.subTest(constraint=code):
+                self.assertTrue(any(msg.startswith(code) for msg in verify(inst, timetable)))
+        self.assertEqual(verify(inst, [(0, 0, 1), (1, 2, 0)]), [])
+
+
+# --------------------------- Command line ----------------------------
+def parse_closed(text):
+    """Parse an X2 closure 'ROOM:SLOT' into a (room, slot) pair."""
+    try:
+        r, t = text.split(":")
+        return int(r), int(t)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected ROOM:SLOT, got '{text}'")
+
+
+def parse_constraints(text):
+    """Parse a comma-separated subset of X1,X2,X3."""
+    names = {c.strip().upper() for c in text.split(",") if c.strip()}
+    if not names <= set(EXTENDED_CONSTRAINTS):
+        raise argparse.ArgumentTypeError(f"choose from {','.join(EXTENDED_CONSTRAINTS)}")
+    return names
+
+
 if __name__ == '__main__':
-    args = sys.argv[1:]
-    extended = "--extended" in args
-    check_unique = "--check-unique" in args
-    explain = "--explain" in args
-    show_stats = "--stats" in args
+    parser = argparse.ArgumentParser(description="Z3-based exam timetabling solver")
+    parser.add_argument("files", nargs="*", default=["sat1.txt"], help="instance file(s)")
+    parser.add_argument("-f", dest="formulation", type=str.lower, choices=["a", "b"], default="a",
+                        help="formulation: a = Integer CSP (default), b = Boolean one-hot")
+    parser.add_argument("--check-unique", action="store_true", help="check whether the timetable is unique")
+    parser.add_argument("--explain", action="store_true", help="print a minimal unsat core when unsat")
+    parser.add_argument("--stats", action="store_true", help="print Z3 search statistics")
+    parser.add_argument("--test", action="store_true", help="run the test suite and exit")
+    parser.add_argument("--benchmark", action="store_true", help="run the A vs B scaling experiment and exit")
 
-    # -f a | -f b selects the formulation (default: A)
-    formulation = "a"
-    if "-f" in args:
-        idx = args.index("-f")
-        if idx + 1 < len(args):
-            formulation = args[idx + 1].lower()
+    ext = parser.add_argument_group("additional constraints (used with --extended)")
+    ext.add_argument("--extended", action="store_true", help="add the additional constraints X1-X3")
+    ext.add_argument("--constraints", type=parse_constraints, default=set(EXTENDED_CONSTRAINTS),
+                     help="comma-separated subset of X1,X2,X3 to add (default: all)")
+    ext.add_argument("--invigilators", type=int, metavar="K", help="X1: max exams per slot (default: rooms - 1)")
+    ext.add_argument("--closed", type=parse_closed, action="append", metavar="ROOM:SLOT",
+                     help="X2: room unavailable in slot; repeatable (default: largest room in slot 0)")
+    ext.add_argument("--slots-per-day", type=int, metavar="N", help="X3: slots per day (default: 3)")
+    ext.add_argument("--max-per-day", type=int, metavar="M", help="X3: max exams per student per day (default: 1)")
+    args = parser.parse_args()
 
-    # Every remaining argument is an instance file (sat1.txt if none given)
-    flags = {"--extended", "--check-unique", "--explain", "--stats", "-f", "a", "b"}
-    files = [a for a in args if a not in flags and not a.startswith("-")] or ["sat1.txt"]
-
-    for fn in files:
-        print(f"\n=== {fn} [Formulation {formulation.upper()}] ===")
-        solve(read_file(fn),
-              formulation=formulation,
-              extended=extended,
-              check_unique=check_unique,
-              explain=explain,
-              show_stats=show_stats)
+    if args.test:
+        unittest.main(argv=["solver.py", "-v"])
+    elif args.benchmark:
+        run_scaling_experiment()
+    else:
+        for fn in args.files:
+            print(f"\n=== {fn} [Formulation {args.formulation.upper()}] ===")
+            inst = read_file(fn)
+            cfg = ExtendedConfig(inst, enabled=args.constraints)
+            if args.invigilators is not None:
+                cfg.max_exams_per_slot = args.invigilators
+            if args.closed:
+                cfg.room_unavailable = defaultdict(set)
+                for r, t in args.closed:
+                    cfg.room_unavailable[r].add(t)
+            if args.slots_per_day is not None:
+                cfg.slots_per_day = args.slots_per_day
+            if args.max_per_day is not None:
+                cfg.max_exams_per_day = args.max_per_day
+            solve(inst,
+                  formulation=args.formulation,
+                  extended=args.extended,
+                  cfg=cfg,
+                  check_unique=args.check_unique,
+                  explain=args.explain,
+                  show_stats=args.stats)

@@ -965,8 +965,7 @@ def parse_constraints(text):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Z3-based exam timetabling solver")
-    parser.add_argument("files", nargs="*", default=[os.path.join(INSTANCE_DIR, "sat1.txt")],
-                        help="instance file(s)")
+    parser.add_argument("files", nargs="*", help="instance file(s) to solve")
     parser.add_argument("-f", dest="formulation", type=str.lower, choices=["a", "b", "c"], default="c",
                         help="formulation: a = Integer CSP, b = Boolean one-hot, c = slot-only + Hall (default)")
     parser.add_argument("--check-unique", action="store_true", help="check whether the timetable is unique")
@@ -1003,10 +1002,22 @@ if __name__ == '__main__':
     elif args.benchmark:
         run_scaling_experiment()
     else:
+        # No instance given: show how to use the solver instead of failing
+        if not args.files:
+            parser.print_help()
+            parser.exit(1, "\nerror: give at least one instance file, e.g. python solver.py sat1.txt\n")
+
+        # Resolve every file before solving any, so a typo is reported up front.
+        # Shortcut: "sat1.txt" also finds instances/sat1.txt next to this script.
+        files = []
         for fn in args.files:
-            # Shortcut: "sat1.txt" also finds instances/sat1.txt
-            if not os.path.exists(fn) and os.path.exists(os.path.join(INSTANCE_DIR, fn)):
+            if not os.path.isfile(fn) and os.path.isfile(os.path.join(INSTANCE_DIR, fn)):
                 fn = os.path.join(INSTANCE_DIR, fn)
+            if not os.path.isfile(fn):
+                parser.error(f"file not found: {fn}")
+            files.append(fn)
+
+        for fn in files:
             # The header is only needed to tell several files apart
             if args.verbose or len(args.files) > 1:
                 print(f"\n=== {fn} [Formulation {args.formulation.upper()}] ===")
